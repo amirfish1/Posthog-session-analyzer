@@ -61,6 +61,12 @@ const MAX_RETRIES = 5;
 // retain their existing retry policy when no deadline was supplied.
 const deadline = Number(process.env.POSTHOG_DOWNLOAD_DEADLINE_MS) || Infinity;
 
+// Scheduled callers share their service cgroup with the downloader and parser.
+// Budget both response bytes and embedded gzip expansion across all blob batches.
+const batchMode = Number.isFinite(deadline);
+let snapshotBytesLeft = 32 * 1024 * 1024;
+class ReplayTooLarge extends Error {}
+
 class PosthogThrottled extends Error {
   constructor(retryAt) {
     super('PostHog 429 throttled');
@@ -141,7 +147,30 @@ async function requestJson(url) {
 }
 
 async function requestText(url) {
-  return fetchWithRetry(url, (res) => res.text());
+  return fetchWithRetry(url, async (res) => {
+    if (!batchMode) return res.text();
+    if (!res.body) return '';
+    const chunks = [];
+    for await (const chunk of res.body) {
+      snapshotBytesLeft -= chunk.byteLength;
+      if (snapshotBytesLeft < 0) throw new ReplayTooLarge();
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks).toString('utf8');
+  });
+}
+
+function inflateSnapshot(buffer) {
+  if (!batchMode) return zlib.gunzipSync(buffer);
+  if (snapshotBytesLeft === 0) throw new ReplayTooLarge();
+  try {
+    const bytes = zlib.gunzipSync(buffer, { maxOutputLength: snapshotBytesLeft });
+    snapshotBytesLeft -= bytes.length;
+    return bytes;
+  } catch (error) {
+    if (error.code === 'ERR_BUFFER_TOO_LARGE') throw new ReplayTooLarge();
+    throw error;
+  }
 }
 
 async function main() {
@@ -195,13 +224,14 @@ async function main() {
           if (eventObject.data && typeof eventObject.data === 'string') {
             const buffer = Buffer.from(eventObject.data, 'binary');
             if (buffer.length > 2 && buffer[0] === 0x1f && buffer[1] === 0x8b) {
-              const decompressed = zlib.gunzipSync(buffer);
+              const decompressed = inflateSnapshot(buffer);
               eventObject.data = JSON.parse(decompressed.toString('utf8'));
             }
           }
           
           allSnapshots.push(eventObject);
         } catch (err) {
+          if (err instanceof ReplayTooLarge) throw err;
           console.warn(`  Warning: Failed to parse line ${index + 1} in batch: ${err.message}`);
         }
       });
@@ -226,7 +256,7 @@ async function main() {
     
     // Save JSON file
     const jsonPath = path.join(outputDir, `posthog-session-${sessionId}.json`);
-    fs.writeFileSync(jsonPath, JSON.stringify(outputJSON, null, 2));
+    fs.writeFileSync(jsonPath, JSON.stringify(outputJSON, null, batchMode ? 0 : 2));
     console.log(`Saved raw session recording JSON to:\n👉 "${jsonPath}"`);
     
     // Automatically run the parsing script
@@ -237,6 +267,11 @@ async function main() {
     execSync(`node "${parserPath}" "${jsonPath}" "${mdPath}"`, { stdio: 'inherit' });
     
   } catch (error) {
+    if (error instanceof ReplayTooLarge) {
+      console.error('POSTHOG_REPLAY_TOO_LARGE');
+      process.exitCode = 76;
+      return;
+    }
     if (error instanceof PosthogThrottled) {
       console.error(`POSTHOG_RETRY_AT_MS=${error.retryAt}`);
       process.exitCode = 75;

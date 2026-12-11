@@ -213,7 +213,7 @@ const timeline = [];
  * (carrying `method` and the request/response headers) and once as a bare
  * PerformanceResourceTiming replayed out of the browser's buffer, flagged
  * `isInitial: true` and carrying NO method. Both describe the same request —
- * identical `startTime`, `duration` and `responseStatus`, differing only in
+ * identical `startTime`, `duration` and HTTP status, differing only in
  * `timeOrigin`/`timestamp`.
  *
  * Emitting both used to do two kinds of damage in the report:
@@ -224,10 +224,21 @@ const timeline = [];
  *    endpoint (BECKY-1425, 2026-09-07 — the route exports no GET at all).
  *  - every request's `(xN)` occurrence count was doubled.
  *
- * So key each request on its identity and keep the FIRST copy seen, which is
- * the captured one that actually knows the verb.
+ * Key each request on its identity and prefer the copy that records the verb.
  */
-const seenNetworkEntries = new Set();
+const seenNetworkEntries = new Map();
+
+function recordedHttpStatus({ responseStatus, status }) {
+  // Performance entries use responseStatus. Fetch captures can use status.
+  // Zero is a browser sentinel for an unavailable HTTP status.
+  for (const value of [responseStatus, status]) {
+    if (typeof value === 'number' || (typeof value === 'string' && /^[1-5]\d{2}$/.test(value))) {
+      const code = Number(value);
+      if (Number.isInteger(code) && code >= 100 && code <= 599) return code;
+    }
+  }
+  return undefined;
+}
 
 /**
  * One PostHog recording can contain snapshots from SEVERAL browser tabs —
@@ -313,11 +324,12 @@ fileData.snapshots.forEach(s => {
         // See seenNetworkEntries above: the same request arrives twice and only
         // one copy knows its method. The window is part of the identity — two
         // tabs issuing the same request are two real requests.
-        const identity = `${win}|${name}|${r.startTime}|${r.duration}|${r.responseStatus}`;
-        if (seenNetworkEntries.has(identity)) return;
-        seenNetworkEntries.add(identity);
+        const status = recordedHttpStatus(r);
+        const identity = `${win}|${name}|${r.startTime}|${r.duration}|${status}`;
+        const previous = seenNetworkEntries.get(identity);
+        if (previous && (previous.methodCaptured || !r.method)) return;
 
-        timeline.push({
+        const entry = {
           ts,
           type: 'API',
           url: name,
@@ -326,7 +338,8 @@ fileData.snapshots.forEach(s => {
           // method for (navigations, scripts, iframes). Never invent a verb for
           // a fetch/XHR — a wrong verb reads as a different endpoint.
           method: r.method || (/^(fetch|xmlhttprequest)$/i.test(r.initiatorType || '') ? '(method not captured)' : 'GET'),
-          status: r.responseStatus,
+          methodCaptured: Boolean(r.method),
+          status,
           // The network plugin emits a request-start record at fetch time even
           // when no response ever arrives (dead connection, hang, abort) — such
           // records lack responseEnd/duration. Distinguish them from a captured
@@ -335,9 +348,15 @@ fileData.snapshots.forEach(s => {
           // inbox poll logged 22 start-only records while Vercel served every
           // one 200, BECKY-1827). It is a lead to confirm server-side — for a
           // write, the row's updated_at (BECKY-1821); for a read, request logs.
-          responded: r.responseEnd != null || r.duration != null,
+          responded: status != null || r.responseEnd != null || r.duration != null,
           preRecordingAt: preRecordingAt(r),
-        });
+        };
+        if (previous) {
+          Object.assign(previous, entry);
+        } else {
+          seenNetworkEntries.set(identity, entry);
+          timeline.push(entry);
+        }
       }
     });
   }

@@ -216,8 +216,10 @@ async function main() {
     const blobKeys = wanted.map(b => b.blob_key);
     console.log('Blob keys to fetch:', blobKeys.join(', '));
     
-    // PostHog limits requests to 20 blob keys at a time. Fetch in batches.
-    const batchSize = 15;
+    // PostHog rejects a scripted (personal API key) range spanning more than 20
+    // keys, and every batch request counts against the plan's snapshot rate
+    // limit (60/hour on the free tier), so use the whole 20 (OPS-1961).
+    const batchSize = 20;
     let allSnapshots = [];
     let truncated = null;
     

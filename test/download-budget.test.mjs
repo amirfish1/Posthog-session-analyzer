@@ -11,6 +11,8 @@ import { gzipSync } from 'node:zlib';
 const exec = promisify(execFile);
 const session = '00000000-0000-4000-8000-000000000000';
 const MiB = 1024 * 1024;
+// PostHog's SNAPSHOT_MAX_BLOB_KEYS_SCRIPTED: a wider range is a 400.
+const MAX_KEYS = 20;
 const snapshot = (data) => JSON.stringify(['window', { type: 4, timestamp: 1760000000000, data }]) + '\n';
 
 async function download(t, batches, { scheduled = true, env = {}, sources: sourceList } = {}) {
@@ -26,12 +28,17 @@ async function download(t, batches, { scheduled = true, env = {}, sources: sourc
     const url = new URL(req.url, 'http://localhost');
     if (!url.pathname.endsWith('/snapshots')) return res.end('{}');
     if (!url.search) {
-      const sources = sourceList ?? Array.from({ length: 15 * batches.length }, (_, blob_key) => ({ blob_key }));
+      const sources = sourceList ?? Array.from({ length: MAX_KEYS * batches.length }, (_, blob_key) => ({ blob_key }));
       requests.push('sources');
       return res.end(JSON.stringify({ sources }));
     }
     requests.push(`${url.searchParams.get('start_blob_key')}-${url.searchParams.get('end_blob_key')}`);
-    const batchIndex = Math.floor(Number(url.searchParams.get('start_blob_key')) / 15);
+    const [start, end] = ['start_blob_key', 'end_blob_key'].map((k) => Number(url.searchParams.get(k)));
+    if (end - start + 1 > MAX_KEYS) {
+      res.statusCode = 400;
+      return res.end('{"detail":"Cannot request more than 20 blob keys at once"}');
+    }
+    const batchIndex = Math.floor(start / MAX_KEYS);
     // No Content-Length, so the downloader needs to enforce the actual bytes.
     for (const part of batches[batchIndex]) res.write(part);
     res.end();
@@ -99,8 +106,8 @@ test('a prefix-keeping batch download returns the events before the budget and s
   assert.match(stderr, /POSTHOG_REPLAY_TRUNCATED/);
   const raw = JSON.parse(await readFile(join(dir, `posthog-session-${session}.json`), 'utf8'));
   assert.deepEqual(raw.data.snapshots.map((s) => s.data.href), ['https://example.invalid/book/first']);
-  assert.equal(raw.data.truncated.blobsTotal, 45);
-  assert.equal(requests.includes('30-44'), false);
+  assert.equal(raw.data.truncated.blobsTotal, 3 * MAX_KEYS);
+  assert.equal(requests.length, 3);
   const timeline = await readFile(join(dir, `posthog-session-${session}.timeline.md`), 'utf8');
   assert.match(timeline, /book\/first/);
   assert.match(timeline, /REPLAY_TRUNCATED/);
@@ -121,4 +128,16 @@ test('a requested window fetches only the blobs that overlap it', async (t) => {
   });
   await result;
   assert.deepEqual(requests, ['sources', '19-29']);
+});
+
+// OPS-1961: each batch is a request against the plan's snapshot rate limit.
+test('a long replay is fetched in the fewest batch requests PostHog accepts', async (t) => {
+  const event = snapshot({ href: 'https://example.invalid/book', width: 900 });
+  const blobs = 5 * MAX_KEYS;
+  const sources = Array.from({ length: blobs }, (_, blob_key) => ({ blob_key }));
+  const { requests, result } = await download(t, Array.from({ length: 5 }, () => [event]), { sources });
+  await result;
+  const ranges = requests.slice(1).map((r) => r.split('-').map(Number));
+  assert.equal(ranges.length, Math.ceil(blobs / MAX_KEYS));
+  assert.deepEqual(ranges.flatMap(([a, b]) => Array.from({ length: b - a + 1 }, (_, k) => a + k)), sources.map((s) => s.blob_key));
 });

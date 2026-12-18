@@ -80,3 +80,13 @@ node download-posthog-session.mjs <session_recording_uuid> [output_directory]
   This will fetch, decompress, and write:
   * `posthog-session-019f1f46-f22b-78b4-a9f5-3a505182331c.json` (uncompressed raw snapshots)
   * `posthog-session-019f1f46-f22b-78b4-a9f5-3a505182331c.timeline.md` (parsed raw log)
+
+## Scheduled callers (batch mode)
+
+When `POSTHOG_DOWNLOAD_DEADLINE_MS` is set, the downloader caps snapshot bytes at
+32 MiB and exits 76 (`POSTHOG_REPLAY_TOO_LARGE`) past it. Optional env:
+
+* `POSTHOG_DOWNLOAD_KEEP_PREFIX=1` — keep the events that fit instead of failing; the
+  export gets `data.truncated` and the timeline a `REPLAY_TRUNCATED` banner.
+* `POSTHOG_DOWNLOAD_FROM_MS` / `POSTHOG_DOWNLOAD_TO_MS` — fetch only snapshot blobs whose
+  recorded time overlaps this window.

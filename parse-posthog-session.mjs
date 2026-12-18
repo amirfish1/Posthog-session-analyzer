@@ -502,7 +502,11 @@ let md = `# PostHog Session Onboarding Report
 **Location:** ${location}  
 **Environment:** ${device} (${browser} on ${os})  
 **Analyzed Events:** ${fileData.snapshots.length} raw snapshots
-${multiWindow ? `
+${fileData.truncated ? `
+> **Partial recording (REPLAY_TRUNCATED):** the download stopped at its size budget
+> after ${fileData.truncated.blobsFetched} of ${fileData.truncated.blobsTotal} snapshot blobs, so this
+> timeline covers only the start of the recording. Absence of a later step is unknown, not evidence it did not happen.
+` : ''}${multiWindow ? `
 > **This recording spans ${windowOrder.length} browser tabs.** Every row is one
 > tab's page; rows in different tabs are PARALLEL pages open at the same time,
 > not the user navigating. A tab that sits on one URL for the whole recording

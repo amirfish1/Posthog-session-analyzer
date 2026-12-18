@@ -66,6 +66,26 @@ const deadline = Number(process.env.POSTHOG_DOWNLOAD_DEADLINE_MS) || Infinity;
 const batchMode = Number.isFinite(deadline);
 let snapshotBytesLeft = 32 * 1024 * 1024;
 class ReplayTooLarge extends Error {}
+// A caller that only reads the start of a timeline (the studio digest keeps
+// 9,000 characters) can ask for the replay's prefix up to the budget instead
+// of nothing. Without this an all-day tab lost its timeline after spending
+// ~10 batch requests of the shared snapshot quota (OPS-1952).
+const keepPrefix = batchMode && process.env.POSTHOG_DOWNLOAD_KEEP_PREFIX === '1';
+// Optional [from, to] in epoch ms: fetch only blobs whose recorded time
+// overlaps it, when the sources list carries timestamps.
+const windowFrom = Number(process.env.POSTHOG_DOWNLOAD_FROM_MS) || -Infinity;
+const windowTo = Number(process.env.POSTHOG_DOWNLOAD_TO_MS) || Infinity;
+
+function blobsInWindow(blobs, from = windowFrom, to = windowTo) {
+  if (from === -Infinity && to === Infinity) return blobs;
+  const kept = blobs.filter((b) => {
+    const start = Date.parse(b.start_timestamp);
+    const end = Date.parse(b.end_timestamp);
+    if (!Number.isFinite(start) || !Number.isFinite(end)) return true;
+    return end >= from && start <= to;
+  });
+  return kept.length ? kept : blobs;
+}
 
 class PosthogThrottled extends Error {
   constructor(retryAt) {
@@ -191,30 +211,40 @@ async function main() {
       return;
     }
     
-    const blobKeys = blobs.map(b => b.blob_key);
+    const wanted = blobsInWindow(blobs);
+    if (wanted.length < blobs.length) console.log(`Keeping ${wanted.length} of ${blobs.length} blobs inside the requested window.`);
+    const blobKeys = wanted.map(b => b.blob_key);
     console.log('Blob keys to fetch:', blobKeys.join(', '));
     
     // PostHog limits requests to 20 blob keys at a time. Fetch in batches.
     const batchSize = 15;
     let allSnapshots = [];
+    let truncated = null;
     
-    for (let i = 0; i < blobKeys.length; i += batchSize) {
+    for (let i = 0; i < blobKeys.length && !truncated; i += batchSize) {
       const batch = blobKeys.slice(i, i + batchSize);
       const startKey = batch[0];
       const endKey = batch[batch.length - 1];
       const batchUrl = `${metaUrl}/snapshots?source=blob_v2&start_blob_key=${startKey}&end_blob_key=${endKey}`;
       
       console.log(`Fetching batch ${Math.floor(i / batchSize) + 1}... (blobs ${startKey} to ${endKey})`);
-      const rawText = await requestText(batchUrl);
+      let rawText;
+      try {
+        rawText = await requestText(batchUrl);
+      } catch (err) {
+        if (!(err instanceof ReplayTooLarge) || !keepPrefix || allSnapshots.length === 0) throw err;
+        truncated = { blobsFetched: i, blobsTotal: blobs.length };
+        break;
+      }
       
       // PostHog snapshot API returns JSON Lines (JSONL) where each line is: [windowId, eventObject]
       const lines = rawText.split('\n').filter(line => line.trim().length > 0);
       console.log(`  Received ${lines.length} lines.`);
       
-      lines.forEach((line, index) => {
+      for (const [index, line] of lines.entries()) {
         try {
           const parsed = JSON.parse(line);
-          if (!Array.isArray(parsed) || parsed.length < 2) return;
+          if (!Array.isArray(parsed) || parsed.length < 2) continue;
           
           const windowId = parsed[0];
           const eventObject = parsed[1];
@@ -231,10 +261,19 @@ async function main() {
           
           allSnapshots.push(eventObject);
         } catch (err) {
-          if (err instanceof ReplayTooLarge) throw err;
-          console.warn(`  Warning: Failed to parse line ${index + 1} in batch: ${err.message}`);
+          if (!(err instanceof ReplayTooLarge)) {
+            console.warn(`  Warning: Failed to parse line ${index + 1} in batch: ${err.message}`);
+            continue;
+          }
+          if (!keepPrefix || allSnapshots.length === 0) throw err;
+          truncated = { blobsFetched: i, blobsTotal: blobs.length };
+          break;
         }
-      });
+      }
+    }
+    if (truncated) {
+      truncated.blobsSkippedOutsideWindow = blobs.length - wanted.length;
+      console.error('POSTHOG_REPLAY_TRUNCATED');
     }
     
     console.log(`\nTotal events decompressed & merged: ${allSnapshots.length}`);
@@ -250,7 +289,8 @@ async function main() {
           distinct_ids: meta.distinct_id ? [meta.distinct_id] : [],
           properties: meta.person?.properties || {}
         },
-        snapshots: allSnapshots
+        snapshots: allSnapshots,
+        ...(truncated && { truncated }),
       }
     };
     
